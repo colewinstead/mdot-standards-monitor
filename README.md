@@ -165,6 +165,29 @@ document link to its error page. The warning includes the final response URL to 
 this case. The monitor rejects that HTML and retains the last good document snapshot; the
 published link must be repaired by MDOT. A ProjectWise `504: Gateway Time-out` is a separate
 server availability failure. Document warnings go only to the configured failure recipient.
+Warnings are grouped by failure type and sent when coverage changes. Repeated failures of the
+same type for the same files are quiet. A successful download clears the corresponding warning
+and is reported as recovery.
+
+### RWD CADD Manual coverage
+
+`check --dry-run` reports manual coverage separately. A successful check records the listing and
+final download URLs, download time, and content fingerprint, and compares against the baseline when
+available. A form, sign-in redirect, access-denied response, or unrelated PDF does not establish
+coverage. Run the live check in the same Windows and network context as the scheduled task.
+
+### Optional AI summaries
+
+Set `MDOT_SUMMARY_MODEL` to the approved image-capable OpenAI model to enable summaries. Provide
+`OPENAI_API_KEY` securely to the same Windows account and process that runs the scheduled check.
+Use an approved API project and confirm what evidence it may receive before enabling the setting
+for scheduled runs. Keep the credential outside the repository and monitor configuration.
+
+`py -3.14 .\monitor.py local-test --with-api` sends fictional change evidence to the API and
+writes an HTML report. It does not open Outlook, send email, or change the saved baseline.
+Normal checks request summaries after confirming an alert, using the evidence for that report's
+recipient group. The exact changes and previews remain in the report. If a summary fails, the
+existing report is delivered and the failure recipient receives one private summary notice.
 
 Existing installations can pull updates in place. The scheduled task, configuration, baseline, and
 history remain intact; do not rerun `install.ps1` merely to update the program.

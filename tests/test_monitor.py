@@ -1,10 +1,11 @@
 import argparse
 import io
+import json
 import tempfile
 import unittest
 from unittest import mock
 from email.message import Message
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 import zipfile
 from pathlib import Path
 import sys
@@ -159,6 +160,25 @@ def document(url, title, digest):
 
 
 class ComparisonTests(unittest.TestCase):
+    def test_manual_link_replacement_counts_once_beside_unrelated_change(self):
+        manual = document("https://mdot.ms.gov/documents/manual.pdf", "RWD CADD Manual", "saved")
+        form = {"url": "https://mdot.ms.gov/portal/request", "title": manual["title"], "section": manual["section"]}
+        other = document("https://mdot.ms.gov/documents/other.pdf", "Other PDF", "old")
+        old = snapshot(documents=[manual, other], links=[manual])
+        new = snapshot(documents=[manual, {**other, "sha256": "new"}], links=[form])
+        new.update({"generated_at": "now", "page_url": monitor.DEFAULT_URL})
+
+        changes = monitor.compare_snapshots(old, new)
+        self.assertEqual(2, monitor.change_count(changes))
+        self.assertTrue(changes["documents_relinked"][0]["content_unverified"])
+        self.assertTrue(changes["documents_modified"])
+        report = monitor.format_change_email(changes, new)
+        for value in (manual["url"], form["url"], "couldn't verify whether the document itself changed", "Other PDF"):
+            self.assertIn(value, report)
+        ambiguous = {**new, "links": [form, {**form, "url": form["url"] + "/alternate"}]}
+        self.assertEqual([], monitor.compare_snapshots(old, ambiguous)["documents_relinked"])
+        self.assertFalse(monitor.has_changes(monitor.compare_snapshots(new, new)))
+
     def test_unchanged(self):
         value = snapshot(documents=[document("https://mdot.ms.gov/documents/a.pdf", "A", "1")])
         changes = monitor.compare_snapshots(value, value)
@@ -760,6 +780,150 @@ class StorageAndEmailTests(unittest.TestCase):
 
 
 class FeatureTests(unittest.TestCase):
+    def test_warning_changes_are_private_and_survive_a_runtime_reload(self):
+        config = {"failure_recipient": "owner@example.com"}
+        logger = mock.Mock()
+        runtime = monitor.default_runtime()
+        first = {"identity": "one", "title": "One.dgn", "kind": "Server returned a web page", "error": "Error A"}
+        second = {**first, "identity": "two", "title": "Two.dgn"}
+        with tempfile.TemporaryDirectory() as directory, \
+             mock.patch("monitor.RUNTIME_FILE", Path(directory) / "runtime.json"), \
+             mock.patch("monitor.send_outlook") as sender:
+            monitor.notify_document_errors({"document_errors": [first, second]}, config, logger, runtime)
+            monitor.atomic_write_json(monitor.RUNTIME_FILE, runtime)
+            runtime = monitor.load_runtime()
+            monitor.notify_document_errors({"document_errors": [second, {**first, "error": "New wording"}]}, config, logger, runtime)
+            self.assertEqual(1, sender.call_count)
+            self.assertIn("Server returned a web page: 2 file(s)", sender.call_args.args[1])
+            self.assertIn("One.dgn", sender.call_args.args[1])
+            self.assertIn("Two.dgn", sender.call_args.args[1])
+
+            monitor.notify_document_errors({"document_errors": [second], "checked_documents": ["one"]}, config, logger, runtime)
+            self.assertIn("Checked successfully again: One.dgn", sender.call_args.args[1])
+            timed_out = {**second, "kind": "Download timed out"}
+            monitor.notify_document_errors({"document_errors": [timed_out]}, config, logger, runtime)
+            self.assertIn("Download timed out", sender.call_args.args[1])
+            monitor.notify_document_errors({"checked_documents": ["two"]}, config, logger, runtime)
+            self.assertIn("Checked successfully again: Two.dgn", sender.call_args.args[1])
+            monitor.notify_document_errors({}, config, logger, runtime)
+            self.assertEqual(4, sender.call_count)
+            self.assertTrue(all(call.args[2] == ["owner@example.com"] for call in sender.call_args_list))
+
+    def test_manual_coverage_requires_the_actual_pdf_and_retains_the_baseline(self):
+        import pymupdf
+
+        url = "https://mdot.ms.gov/portal/request"
+        page = f'<main><h1>Manuals</h1><a href="{url}">RWD CADD Manual</a></main>'
+
+        def pdf_bytes(title):
+            with pymupdf.open() as pdf:
+                pdf.new_page().insert_text((72, 72), title)
+                return pdf.tobytes()
+
+        def response(content, mime, final_url):
+            result = mock.MagicMock()
+            result.__enter__.return_value = result
+            result.headers = Message()
+            result.headers.add_header("Content-Type", mime)
+            result.geturl.return_value = final_url
+            result.read.side_effect = [content, b""]
+            return result
+
+        options = {"store_previews": False, "retry_attempts": 1}
+        with mock.patch("monitor.render_page", return_value=page), mock.patch("monitor.urlopen") as opener:
+            manual = pdf_bytes("RWD CADD Manual")
+            opener.return_value = response(manual, "application/pdf", "https://mdot.ms.gov/manual.pdf")
+            old = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), **options)
+            self.assertEqual("checked", old["rwd_manual_coverage"]["status"])
+            self.assertTrue(old["rwd_manual_coverage"]["downloaded_at"])
+            opener.return_value = response(manual, "application/pdf", "https://mdot.ms.gov/manual.pdf")
+            current = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), previous_snapshot=old, **options)
+            self.assertEqual("unchanged", current["rwd_manual_coverage"]["comparison"])
+            self.assertEqual(old["documents"][0]["sha256"], current["rwd_manual_coverage"]["baseline_sha256"])
+            for mime, destination, body, kind in (
+                ("text/html", "https://mdot.ms.gov/signin", b"<html>Sign in</html>", "Sign-in required"),
+                ("text/html", url, b"<form>Request access</form>", "Server returned a web page"),
+                ("application/pdf", url, pdf_bytes("RWD Workflow Training ORD"), "Manual PDF unverified"),
+                ("application/pdf", url, b"<html>Access denied</html>", "Manual PDF unverified"),
+                (None, url, None, "Access denied"),
+            ):
+                with self.subTest(kind=kind):
+                    if mime is None:
+                        opener.side_effect = HTTPError(url, 403, "Forbidden", None, None)
+                    else:
+                        opener.return_value = response(body, mime, destination)
+                    current = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), previous_snapshot=old, **options)
+                    self.assertEqual("unverified", current["rwd_manual_coverage"]["status"])
+                    self.assertEqual(kind, current["document_errors"][0]["kind"])
+                    self.assertEqual(old["documents"][0]["sha256"], current["documents"][0]["sha256"])
+                    self.assertFalse(monitor.has_changes(monitor.compare_snapshots(old, current)))
+
+    def test_summary_request_uses_structured_spreadsheet_context_and_handles_empty_output(self):
+        before = document("https://mdot.ms.gov/documents/pay.xlsx?key=private", "Pay items", "old")
+        cells = [{"sheet": "Items", "cell": address, "value": value} for address, value in (
+            ("A1", "Pay item"), ("F1", "Quantity (tons)"), ("A27", "Aggregate"), ("F27", "120"),
+        )]
+        before["analysis"] = {"kind": "excel_cells", "cells": cells}
+        after = {**before, "sha256": "new", "analysis": {
+            "kind": "excel_cells", "cells": [*cells[:-1], {**cells[-1], "value": "150"}],
+        }}
+        changes = monitor.compare_snapshots(snapshot(documents=[before]), snapshot(documents=[after]))
+        output = {"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": "Aggregate increased from 120 to 150 tons."},
+        ]}]}
+        with mock.patch.dict("monitor.os.environ", {"OPENAI_API_KEY": "mock-key"}), \
+             mock.patch("monitor.http.client.HTTPSConnection") as connector:
+            connection = connector.return_value
+            response = connection.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(output).encode()
+            self.assertIn("150 tons", monitor.request_change_summary(changes, monitor.DEFAULT_URL, "test-model"))
+            payload = json.loads(connection.request.call_args.args[2])
+            self.assertFalse(payload["store"])
+            evidence = payload["input"][0]["content"][0]["text"]
+            for value in ("F27", "120", "150", "Aggregate", "Quantity (tons)"):
+                self.assertIn(value, evidence)
+            self.assertNotIn("key=private", evidence)
+            response.read.return_value = b'{"status":"completed","output":[]}'
+            with self.assertRaisesRegex(monitor.MonitorError, "usable summary"):
+                monitor.request_change_summary(changes, monitor.DEFAULT_URL, "test-model")
+
+    def test_summary_outputs_stay_routed_and_failures_are_grouped_privately(self):
+        old = snapshot()
+        current = snapshot(documents=[
+            {**document("https://mdot.ms.gov/documents/a.pdf", "Road standard", "a"), "section": "Roadway"},
+            {**document("https://mdot.ms.gov/documents/b.pdf", "Bridge standard", "b"), "section": "Bridge"},
+        ])
+        current.update({"generated_at": "now", "page_url": monitor.DEFAULT_URL})
+        config = {"failure_recipient": "owner@example.com", "recipient_rules": [
+            {"name": "Roadway", "recipients": ["road@example.com"], "filters": {"sections": ["Roadway"]}},
+            {"name": "Bridge", "recipients": ["bridge@example.com"], "filters": {"sections": ["Bridge"]}},
+        ]}
+        changes = monitor.compare_snapshots(old, current)
+        batches = monitor.notification_batches(changes, config)
+        with mock.patch.dict("monitor.os.environ", {"MDOT_SUMMARY_MODEL": "mock-model"}), \
+             mock.patch("monitor.request_change_summary", side_effect=["Road summary <escaped>", TimeoutError()]) as api, \
+             mock.patch("monitor.send_outlook") as sender:
+            monitor.send_change_notifications(batches, current, config, mock.Mock())
+            self.assertEqual(2, api.call_count)
+            self.assertEqual(["Road standard"], [item["title"] for item in api.call_args_list[0].args[0]["documents_added"]])
+            road, bridge, private = [call.args for call in sender.call_args_list]
+            self.assertIn("Road summary &lt;escaped&gt;", road[1])
+            self.assertNotIn("AI summary", bridge[1])
+            self.assertIn("Bridge standard", bridge[1])
+            self.assertEqual(["owner@example.com"], private[2])
+            self.assertIn("Bridge: TimeoutError", private[1])
+            sender.reset_mock()
+            api.reset_mock(side_effect=True)
+            api.side_effect = TimeoutError()
+            monitor.send_change_notifications(batches, current, config, mock.Mock())
+            self.assertEqual(3, sender.call_count)
+            self.assertIn("Roadway: TimeoutError", sender.call_args.args[1])
+            self.assertIn("Bridge: TimeoutError", sender.call_args.args[1])
+            api.reset_mock()
+            monitor.send_change_notifications([], current, config, mock.Mock())
+            api.assert_not_called()
+
     def test_weekly_health_summary_uses_only_failure_recipient(self):
         original_paths = (
             monitor.STATE_FILE, monitor.RUNTIME_FILE, monitor.LOCK_FILE,
@@ -1003,10 +1167,13 @@ class FeatureTests(unittest.TestCase):
                      mock.patch("monitor.build_snapshot", side_effect=[changed, baseline]), \
                      mock.patch("monitor.setup_logging", return_value=mock.Mock()), \
                      mock.patch("monitor.time.sleep"), \
+                     mock.patch.dict("monitor.os.environ", {"MDOT_SUMMARY_MODEL": "mock-model"}), \
+                     mock.patch("monitor.request_change_summary") as api, \
                      mock.patch("monitor.send_outlook") as sender, \
                      mock.patch("monitor.cleanup_preview_cache"):
                     self.assertEqual(0, monitor.run_check(args))
                     sender.assert_not_called()
+                    api.assert_not_called()
                 events = monitor.read_json(monitor.HISTORY_FILE)
                 self.assertEqual("suppressed", events[0]["kind"])
             finally:
