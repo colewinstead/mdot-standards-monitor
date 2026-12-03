@@ -98,10 +98,10 @@ py -3.14 .\monitor.py update
 - `initialize` deliberately replaces the baseline without sending an update alert.
 - `send-test` sends a clearly labeled test message.
 - `send-preview` sends a clearly labeled fictional example of a change report.
-- `local-test --open` creates a temporary MDOT-like page and documents, changes them, and
-  opens the resulting HTML alert. It exercises Chrome rendering, downloads, hashes, PDF
-  page comparison, change detection, and report formatting without Outlook, Task Scheduler,
-  network access, configured recipients, or changes to the saved baseline.
+- `local-test --open` creates and changes local HTML and document fixtures, then opens the
+  resulting HTML alert. It exercises HTML parsing, file validation and hashing, PDF page
+  comparison, change detection, and report formatting without starting a web server, accessing
+  the network or Outlook, or changing the saved baseline.
 - `status` reports the baseline, last success/change/error, run duration, Chrome and Outlook
   availability, history count, and Windows scheduled-task status. Add `--json` for automation.
 - `history --open` builds and opens the local event dashboard. Change reports contain embedded
@@ -174,14 +174,19 @@ and is reported as recovery.
 `check --dry-run` reports manual coverage separately. A successful check records the listing and
 final download URLs, download time, and content fingerprint, and compares against the baseline when
 available. A form, sign-in redirect, access-denied response, or unrelated PDF does not establish
-coverage. Run the live check in the same Windows and network context as the scheduled task.
+coverage. After MDOT sign-in, the listing opens a CADD Community post titled `Roadway Training
+Manual for ORD`. That post and the public one-page link sheet both lead to `RWD_Workflow_Training_ORD.pdf`.
+Manual coverage remains unverified until MDOT identifies the current manual and an approved download
+source. Run the live check in the same Windows and network context as the scheduled task.
 
 ### Optional AI summaries
 
-Set `MDOT_SUMMARY_MODEL` to the approved image-capable OpenAI model to enable summaries. Provide
-`OPENAI_API_KEY` securely to the same Windows account and process that runs the scheduled check.
-Use an approved API project and confirm what evidence it may receive before enabling the setting
-for scheduled runs. Keep the credential outside the repository and monitor configuration.
+Set the approved image-capable model for scheduled runs with
+`py -3.14 .\monitor.py config set-summary-model gpt-6.2-sol`. Omit the model name to disable
+summaries. The `MDOT_SUMMARY_MODEL` process environment variable can override this setting. On Windows,
+the monitor uses the current user's DPAPI-protected `openai-key.dpapi` in its local data directory
+when present. Otherwise it uses `OPENAI_API_KEY` from the process environment. Use an approved API
+project and confirm what evidence it may receive before setting the model for scheduled runs.
 
 `py -3.14 .\monitor.py local-test --with-api` sends fictional change evidence to the API and
 writes an HTML report. It does not open Outlook, send email, or change the saved baseline.
@@ -194,7 +199,11 @@ history remain intact; do not rerun `install.ps1` merely to update the program.
 
 The monitor follows changes on the MDOT page and hashes files exposed by the recursively expanded MDOT folder grids. It records the presence, title, and URL of third-party links but does not crawl or hash external websites.
 
-One ProjectWise-hosted PDF, `RWD Workflow Training ORD`, is dynamically resolved from the RWD CADD Manual on every run. The resolver accepts exactly one link matching the trusted ProjectWise host and download path, so a changed ProjectWise key is followed automatically while every other embedded link remains ignored. Multiple matching destinations cause a safe failure instead of an ambiguous selection.
+One ProjectWise-hosted PDF, `RWD Workflow Training ORD`, is dynamically resolved from MDOT's public
+one-page link sheet on every run. The resolver accepts exactly one link matching the trusted
+ProjectWise host and download path, so a changed ProjectWise key is followed automatically while
+every other embedded link remains ignored. Multiple matching destinations cause a safe failure
+instead of an ambiguous selection.
 
 ## ProjectWise Explorer folder monitoring (planned)
 

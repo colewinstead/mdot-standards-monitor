@@ -815,9 +815,15 @@ class FeatureTests(unittest.TestCase):
         url = "https://mdot.ms.gov/portal/request"
         page = f'<main><h1>Manuals</h1><a href="{url}">RWD CADD Manual</a></main>'
 
-        def pdf_bytes(title):
+        def pdf_bytes(title, projectwise_link=False):
             with pymupdf.open() as pdf:
-                pdf.new_page().insert_text((72, 72), title)
+                page = pdf.new_page()
+                page.insert_text((72, 72), title)
+                if projectwise_link:
+                    page.insert_link({
+                        "kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 60, 200, 80),
+                        "uri": "https://pwlink.bentley.com/link",
+                    })
                 return pdf.tobytes()
 
         def response(content, mime, final_url):
@@ -844,6 +850,7 @@ class FeatureTests(unittest.TestCase):
                 ("text/html", "https://mdot.ms.gov/signin", b"<html>Sign in</html>", "Sign-in required"),
                 ("text/html", url, b"<form>Request access</form>", "Server returned a web page"),
                 ("application/pdf", url, pdf_bytes("RWD Workflow Training ORD"), "Manual PDF unverified"),
+                ("application/pdf", url, pdf_bytes("RWD CADD Manual", projectwise_link=True), "Manual PDF unverified"),
                 ("application/pdf", url, b"<html>Access denied</html>", "Manual PDF unverified"),
                 (None, url, None, "Access denied"),
             ):
@@ -871,7 +878,7 @@ class FeatureTests(unittest.TestCase):
         output = {"status": "completed", "output": [{"type": "message", "content": [
             {"type": "output_text", "text": "Aggregate increased from 120 to 150 tons."},
         ]}]}
-        with mock.patch.dict("monitor.os.environ", {"OPENAI_API_KEY": "mock-key"}), \
+        with mock.patch("monitor.summary_api_key", return_value="mock-key"), \
              mock.patch("monitor.http.client.HTTPSConnection") as connector:
             connection = connector.return_value
             response = connection.getresponse.return_value
@@ -895,17 +902,19 @@ class FeatureTests(unittest.TestCase):
             {**document("https://mdot.ms.gov/documents/b.pdf", "Bridge standard", "b"), "section": "Bridge"},
         ])
         current.update({"generated_at": "now", "page_url": monitor.DEFAULT_URL})
-        config = {"failure_recipient": "owner@example.com", "recipient_rules": [
+        config = {"failure_recipient": "owner@example.com", "summary_model": "mock-model", "recipient_rules": [
             {"name": "Roadway", "recipients": ["road@example.com"], "filters": {"sections": ["Roadway"]}},
             {"name": "Bridge", "recipients": ["bridge@example.com"], "filters": {"sections": ["Bridge"]}},
         ]}
         changes = monitor.compare_snapshots(old, current)
         batches = monitor.notification_batches(changes, config)
-        with mock.patch.dict("monitor.os.environ", {"MDOT_SUMMARY_MODEL": "mock-model"}), \
+        summary_env = {key: value for key, value in monitor.os.environ.items() if key != "MDOT_SUMMARY_MODEL"}
+        with mock.patch.dict("monitor.os.environ", summary_env, clear=True), \
              mock.patch("monitor.request_change_summary", side_effect=["Road summary <escaped>", TimeoutError()]) as api, \
              mock.patch("monitor.send_outlook") as sender:
             monitor.send_change_notifications(batches, current, config, mock.Mock())
             self.assertEqual(2, api.call_count)
+            self.assertTrue(all(call.args[2] == "mock-model" for call in api.call_args_list))
             self.assertEqual(["Road standard"], [item["title"] for item in api.call_args_list[0].args[0]["documents_added"]])
             road, bridge, private = [call.args for call in sender.call_args_list]
             self.assertIn("Road summary &lt;escaped&gt;", road[1])
