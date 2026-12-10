@@ -302,29 +302,33 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(changes["documents_removed"])
         self.assertFalse(monitor.has_changes(changes))
 
-    def test_retired_memos_are_not_downloaded_or_reported_as_removed(self):
-        memos = [
+    def test_excluded_files_are_not_downloaded_or_reported_as_removed(self):
+        excluded = [
             document(monitor.canonicalize_url(
-                monitor.DEFAULT_URL, "/documents/Roadway Design/Standards/Memos/" + filename,
+                monitor.DEFAULT_URL, f"/documents/Roadway Design/Standards/{folder}/{filename}",
             ), filename, "old")
-            for filename in monitor.EXCLUDED_MEMO_FILENAMES
+            for folder, filenames in (
+                ("Memos", monitor.EXCLUDED_MEMO_FILENAMES),
+                ("Vegetation Schedule", monitor.EXCLUDED_VEGETATION_FILENAMES),
+            )
+            for filename in filenames
         ]
-        page = {"text": "Page", "folders": [], "links": memos}
+        page = {"text": "Page", "folders": [], "links": excluded}
         with mock.patch("monitor.render_page", return_value="rendered"), \
              mock.patch("monitor.parse_rendered_page", return_value=page), \
              mock.patch("monitor.download_document") as downloader, \
              mock.patch("monitor.send_outlook") as sender:
             result = monitor.build_snapshot(
                 monitor.DEFAULT_URL, mock.Mock(),
-                previous_snapshot=snapshot(documents=memos, links=memos),
-                extra_documents=memos, store_previews=False,
+                previous_snapshot=snapshot(documents=excluded, links=excluded),
+                extra_documents=excluded, store_previews=False,
             )
             downloader.assert_not_called()
             sender.assert_not_called()
         self.assertEqual([], result["documents"])
         self.assertEqual([], result["document_errors"])
         changes = monitor.compare_snapshots(
-            snapshot(documents=memos, links=memos), snapshot(),
+            snapshot(documents=excluded, links=excluded), snapshot(),
         )
         self.assertFalse(monitor.has_changes(changes))
 
@@ -846,24 +850,54 @@ class FeatureTests(unittest.TestCase):
             current = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), previous_snapshot=old, **options)
             self.assertEqual("unchanged", current["rwd_manual_coverage"]["comparison"])
             self.assertEqual(old["documents"][0]["sha256"], current["rwd_manual_coverage"]["baseline_sha256"])
-            for mime, destination, body, kind in (
-                ("text/html", "https://mdot.ms.gov/signin", b"<html>Sign in</html>", "Sign-in required"),
-                ("text/html", url, b"<form>Request access</form>", "Server returned a web page"),
-                ("application/pdf", url, pdf_bytes("RWD Workflow Training ORD"), "Manual PDF unverified"),
-                ("application/pdf", url, pdf_bytes("RWD CADD Manual", projectwise_link=True), "Manual PDF unverified"),
-                ("application/pdf", url, b"<html>Access denied</html>", "Manual PDF unverified"),
-                (None, url, None, "Access denied"),
+            for mime, destination, body, reason in (
+                ("text/html", "https://mdot.ms.gov/signin", b"<html>Sign in</html>", "response URL: https://mdot.ms.gov/signin"),
+                ("text/html", url, b"<form>Request access</form>", "server returned text/html"),
+                ("application/pdf", url, pdf_bytes("RWD Workflow Training ORD"), "Could not identify the RWD CADD Manual"),
+                ("application/pdf", url, pdf_bytes("RWD CADD Manual", projectwise_link=True), "links to the manual in ProjectWise"),
+                ("application/pdf", url, b"<html>Access denied</html>", "Could not verify the manual PDF"),
+                (None, url, None, "HTTP Error 403"),
             ):
-                with self.subTest(kind=kind):
+                with self.subTest(reason=reason):
                     if mime is None:
                         opener.side_effect = HTTPError(url, 403, "Forbidden", None, None)
                     else:
                         opener.return_value = response(body, mime, destination)
                     current = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), previous_snapshot=old, **options)
                     self.assertEqual("unverified", current["rwd_manual_coverage"]["status"])
-                    self.assertEqual(kind, current["document_errors"][0]["kind"])
+                    self.assertIn(reason, current["rwd_manual_coverage"]["reason"])
+                    self.assertEqual([], current["document_errors"])
                     self.assertEqual(old["documents"][0]["sha256"], current["documents"][0]["sha256"])
                     self.assertFalse(monitor.has_changes(monitor.compare_snapshots(old, current)))
+
+    def test_manual_request_form_is_link_only_and_old_warnings_clear_silently(self):
+        form_url = "https://forms.mdot.state.ms.us/IS/cadd_community/Form/4611"
+        replacement_url = "https://forms.mdot.state.ms.us/IS/cadd_community/Form/4612"
+        page = f'<main><h1>Manuals</h1><a href="{form_url}">RWD CADD Manual</a></main>'
+        legacy_warnings = {
+            monitor.canonicalize_url(monitor.DEFAULT_URL, f"/documents/Roadway Design/Standards/Vegetation Schedule/{name}"):
+            {"title": name, "kind": "Server returned a web page"}
+            for name in monitor.EXCLUDED_VEGETATION_FILENAMES
+        }
+        legacy_warnings[monitor.RWD_MANUAL_ID] = {"title": monitor.RWD_MANUAL_TITLE, "kind": "Sign-in required"}
+        runtime = {"document_warning_state": legacy_warnings}
+        with mock.patch("monitor.render_page", return_value=page) as render, \
+             mock.patch("monitor.download_document", side_effect=monitor.MonitorError("Sign-in required")) as download, \
+             mock.patch("monitor.send_outlook") as sender:
+            old = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), store_previews=False)
+            download.assert_not_called()
+            self.assertEqual(form_url, old["links"][0]["url"])
+
+            render.return_value = page.replace(form_url, replacement_url)
+            new = monitor.build_snapshot(monitor.DEFAULT_URL, mock.Mock(), previous_snapshot=old, store_previews=False)
+            self.assertEqual([], new["document_errors"])
+            changes = monitor.compare_snapshots(old, new)
+            self.assertEqual(1, monitor.change_count(changes))
+            self.assertEqual(replacement_url, changes["documents_relinked"][0]["new"]["url"])
+
+            monitor.notify_document_errors(new, {"failure_recipient": "owner@example.com"}, mock.Mock(), runtime)
+            sender.assert_not_called()
+            self.assertEqual({}, runtime["document_warning_state"])
 
     def test_summary_request_uses_structured_spreadsheet_context_and_handles_empty_output(self):
         before = document("https://mdot.ms.gov/documents/pay.xlsx?key=private", "Pay items", "old")

@@ -35,6 +35,7 @@ APP_NAME = "MDOTStandardsMonitor"
 DEFAULT_URL = "https://mdot.ms.gov/portal/engineering_standards_guides_manuals"
 RWD_MANUAL_ID = "rwd-cadd-manual"
 RWD_MANUAL_TITLE = "RWD CADD Manual"
+RWD_MANUAL_REQUEST_URL = "https://forms.mdot.state.ms.us/IS/cadd_community/Form/4611"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/151 Safari/537.36 MDOTStandardsMonitor/1.0"
@@ -74,6 +75,11 @@ EXCLUDED_MEMO_FILENAMES = {
     "2012-06-06 TCP-10 + SN-8.pdf",
     "2012-09-18 Riprap + Geotextile Fabric at Bridge Sites.pdf",
     "2014-03-11 SDFI-1 + SDFI-1A.pdf",
+}
+EXCLUDED_VEGETATION_FILENAMES = {
+    "D12 Rual GDB DISTRICT 1 OR 2 VEGETATION SCHEDULE RURAL - GRADE + DRAIN AND-OR BRIDGES, EXCLUDING MS DELTA.dgn",
+    "D35 GDB DISTRICT 3 OR 5 VEGETATION SCHEDULE RURAL - GRADE + DRAIN AND-OR BRIDGES, EXCLUDING MS DELTA.dgn",
+    "D67 GDB DISTRICT 6 OR 7 VEGETATION SCHEDULE RURAL-GRADE + DRAIN, BRIDGE AND BRIDGE REPLACEMENT PROJECTS.dgn",
 }
 
 
@@ -220,18 +226,18 @@ def is_mdot_document(url: str) -> bool:
 
 
 def is_excluded_document(item: dict[str, object]) -> bool:
-    """Exclude unmonitored sections and the owner's retired broken memo links."""
+    """Exclude unmonitored sections and specific broken document links."""
     section = str(item.get("section", "")).split(" / ", 1)[0].casefold()
     if section in {value.casefold() for value in EXCLUDED_TOP_CATEGORIES}:
         return True
     parts = urlsplit(str(item.get("url", "")))
     decoded_path = unquote(parts.path).replace("\\", "/")
-    if (
-        parts.hostname in {"mdot.ms.gov", "www.mdot.ms.gov"}
-        and decoded_path.rsplit("/", 1)[0] == "/documents/Roadway Design/Standards/Memos"
-        and decoded_path.rsplit("/", 1)[-1] in EXCLUDED_MEMO_FILENAMES
-    ):
-        return True
+    if parts.hostname in {"mdot.ms.gov", "www.mdot.ms.gov"}:
+        directory, _, filename = decoded_path.rpartition("/")
+        if directory == "/documents/Roadway Design/Standards/Memos" and filename in EXCLUDED_MEMO_FILENAMES:
+            return True
+        if directory == "/documents/Roadway Design/Standards/Vegetation Schedule" and filename in EXCLUDED_VEGETATION_FILENAMES:
+            return True
     path = decoded_path.casefold()
     return path.startswith("/documents/construction/") or path.startswith("/documents/materials/")
 
@@ -968,14 +974,19 @@ def build_snapshot(
         ):
             document_links = [item for item in document_links if not is_rwd_manual(item)]
             if len(manual_links) == 1:
-                document_links.append(manual)
                 known_urls.add(manual["url"])
+                if manual["url"] == RWD_MANUAL_REQUEST_URL:
+                    manual_status = {
+                        "status": "unverified", "listing_url": manual["url"],
+                        "reason": "MDOT lists a request form. Monitoring the listing URL.",
+                    }
+                else:
+                    document_links.append(manual)
             else:
-                kind = "Manual listing is ambiguous" if manual_links else "Manual is no longer listed"
-                document_errors.append(document_failure(manual, DocumentCoverageError(kind, kind)))
-                if previous_manual:
-                    carried_documents.append({**previous_manual, "identity": RWD_MANUAL_ID})
-                manual_status = {"status": "unverified", "reason": kind}
+                reason = "Manual listing is ambiguous" if manual_links else "Manual is no longer listed"
+                manual_status = {"status": "unverified", "reason": reason}
+            if manual_status and previous_manual:
+                carried_documents.append({**previous_manual, "identity": RWD_MANUAL_ID})
     for extra in extra_documents or []:
         extra_url = canonicalize_url(page_url, str(extra["url"]))
         if extra_url not in known_urls:
@@ -1066,16 +1077,18 @@ def build_snapshot(
             if temp_path is not None and not is_manual:
                 raise
             error = normalize_text(str(exc)) or type(exc).__name__
-            logger.error("Could not check %s; continuing: %s", item["title"], error)
-            document_errors.append(document_failure(item, exc))
             if previous:
                 documents.append({**previous, "identity": RWD_MANUAL_ID} if is_manual else dict(previous))
             if is_manual:
+                logger.info("RWD CADD Manual content unverified: %s", error)
                 manual_status = {
                     "status": "unverified", "listing_url": item["url"], "reason": error,
                     "last_good_sha256": (previous or {}).get("sha256"),
                     "last_good_download": (previous or {}).get("downloaded_at"),
                 }
+            else:
+                logger.error("Could not check %s; continuing: %s", item["title"], error)
+                document_errors.append(document_failure(item, exc))
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
@@ -2467,7 +2480,13 @@ def notify_document_errors(
     errors = list(snapshot.get("document_errors", []))
     if runtime is None:
         runtime = {}
-    previous = runtime.get("document_warning_state", {})
+    saved_warnings = runtime.get("document_warning_state", {})
+    previous = {
+        key: item for key, item in saved_warnings.items()
+        if key != RWD_MANUAL_ID and not is_excluded_document({"url": key})
+    }
+    if previous != saved_warnings:
+        runtime["document_warning_state"] = previous
     current = {
         item.get("identity", item.get("url") or item["title"]): {
             "title": item["title"], "kind": item.get("kind", "File unavailable"),

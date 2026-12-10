@@ -4,10 +4,9 @@ This Windows utility checks the MDOT Engineering Standards/Guides/Manuals page e
 
 The website sections **Construction** and **Construction Materials** (the latter is represented by the top-level `Materials` category in the site's data grid) are intentionally excluded, including all of their descendant folders and documents. All other current and newly added folders are included automatically. Folder additions and removals are reported separately; document additions, removals, renames, moves, and content modifications use the existing detailed change report.
 
-The 10 broken historical memo PDFs listed in `EXCLUDED_MEMO_FILENAMES` in `monitor.py`
-(dated 1996-06-04 through 2014-03-11) are also intentionally ignored. They are not downloaded,
-included in document warnings, or reported as removed when upgrading an existing baseline.
-Other memos, vegetation drawings, and the ProjectWise training document remain monitored.
+The exclusions in `monitor.py` cover 10 broken historical memo PDFs and three broken Vegetation
+Schedule DGN files with filenames starting with D12, D35, and D67. The monitor skips downloads,
+warnings, and change reports for those specific files.
 
 For modified files, the report also identifies PDF page numbers and text excerpts, Word paragraph changes, Excel sheet/cell changes, and text-file line changes. Every detected changed PDF page gets a low-resolution before/after preview, including drawings and scanned pages with no extractable text. Previews are no longer limited to the first three changed pages. Added and removed pages show the available side; missing cached images are labeled as unavailable.
 
@@ -175,6 +174,8 @@ and is reported as recovery.
 
 ### RWD CADD Manual coverage
 
+The monitor tracks changes to the RWD CADD Manual listing URL. It skips downloading the current
+CADD Community request form and omits manual download failures from document warning emails.
 `check --dry-run` reports manual coverage separately. A successful check records the listing and
 final download URLs, download time, and content fingerprint, and compares against the baseline when
 available. A form, sign-in redirect, access-denied response, or unrelated PDF does not establish
