@@ -160,6 +160,10 @@ and the weekly health summary go only to the configured failure recipient. The t
 routine health messages. Unchanged daily checks remain silent. Set `heartbeat_days` to zero through
 the configuration command to disable the weekly summary.
 
+If a page scan finds at least 25 fewer MDOT document links and the count drops by at least 25%
+from the saved inventory, the monitor retries the page scan. If all attempts fail, it keeps the
+saved baseline and uses the normal private failure channel.
+
 A document warning saying the server returned `text/html` can mean MDOT redirected a broken
 document link to its error page. The warning includes the final response URL to help identify
 this case. The monitor rejects that HTML and retains the last good document snapshot; the

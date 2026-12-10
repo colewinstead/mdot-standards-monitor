@@ -1191,6 +1191,79 @@ class FeatureTests(unittest.TestCase):
                     monitor.HISTORY_FILE, monitor.HISTORY_DASHBOARD, monitor.HISTORY_REPORTS_DIR,
                 ) = original_paths
 
+    def test_incomplete_confirmation_preserves_baseline_and_retries_the_inventory(self):
+        def render_inventory(count):
+            rows = "".join(
+                f'<tr><td><a href="/documents/manual-{index}.txt">Manual {index}</a></td></tr>'
+                for index in range(count)
+            )
+            return f'<main><h2>Manuals</h2><table data-mdot-monitor-inventory="true">{rows}</table></main>'
+
+        complete = render_inventory(697)
+        incomplete = render_inventory(23)
+        page = monitor.parse_rendered_page(complete, monitor.DEFAULT_URL)
+        analysis = {"kind": "lines", "lines": ["Saved contents"]}
+        baseline = snapshot(
+            text=page["text"],
+            links=page["links"],
+            documents=[dict(item, sha256="saved", analysis=analysis) for item in page["links"]],
+        )
+        baseline.update(schema_version=monitor.SNAPSHOT_SCHEMA_VERSION, generated_at="old", page_url=monitor.DEFAULT_URL)
+        config = {
+            "page_url": monitor.DEFAULT_URL, "recipients": ["team@example.com"],
+            "failure_recipient": "owner@example.com", "extra_documents": [], "dynamic_documents": [],
+            "filters": {}, "recipient_rules": [], "retry_attempts": 2, "retry_delay_seconds": 0,
+            "confirmation_delay_seconds": 1, "heartbeat_days": 0, "history_limit": 10,
+        }
+        args = argparse.Namespace(dry_run=False, initialize=False, no_confirm=False)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            paths = {
+                "STATE_FILE": root / "state.json", "RUNTIME_FILE": root / "runtime.json",
+                "LOCK_FILE": root / "lock", "HISTORY_FILE": root / "history.json",
+                "HISTORY_DASHBOARD": root / "history.html", "HISTORY_REPORTS_DIR": root / "reports",
+            }
+
+            def download(item):
+                digest = "revised" if item["url"].endswith("/manual-0.txt") else "saved"
+                return dict(item, sha256=digest, _temp_path=root / "mock-download")
+
+            with mock.patch.multiple(monitor, **paths), \
+                 mock.patch("monitor.load_config", return_value=config), \
+                 mock.patch("monitor.render_page", side_effect=[
+                     complete, incomplete, incomplete,
+                     complete, incomplete, complete,
+                 ]) as render, \
+                 mock.patch("monitor.download_document", side_effect=download) as downloader, \
+                 mock.patch("monitor.analyze_document", return_value={"kind": "lines", "lines": ["Revised contents"]}), \
+                 mock.patch("monitor.setup_logging", return_value=mock.Mock()), \
+                 mock.patch("monitor.time.sleep"), \
+                 mock.patch.dict("monitor.os.environ", {"MDOT_SUMMARY_MODEL": ""}), \
+                 mock.patch("monitor.request_change_summary") as api, \
+                 mock.patch("monitor.send_outlook") as sender, \
+                 mock.patch("monitor.cleanup_preview_cache"):
+                monitor.atomic_write_json(monitor.STATE_FILE, baseline)
+                baseline_bytes = monitor.STATE_FILE.read_bytes()
+
+                first_result = monitor.run_check(args)
+                self.assertEqual(baseline_bytes, monitor.STATE_FILE.read_bytes(), "incomplete crawl replaced the baseline")
+                self.assertEqual(1, first_result)
+                self.assertEqual(697, downloader.call_count)
+                sender.assert_called_once()
+                self.assertEqual(["owner@example.com"], sender.call_args.args[2])
+                self.assertIn("23 of 697", sender.call_args.args[1])
+                sender.reset_mock()
+
+                self.assertEqual(0, monitor.run_check(args))
+                self.assertEqual(6, render.call_count)
+                sender.assert_called_once()
+                self.assertEqual(["team@example.com"], sender.call_args.args[2])
+                events = monitor.read_json(monitor.HISTORY_FILE)
+                self.assertEqual(1, events[0]["change_count"])
+                self.assertEqual("failure", events[1]["kind"])
+                self.assertEqual(697, len(monitor.read_json(monitor.STATE_FILE)["documents"]))
+                api.assert_not_called()
+
     def test_new_commands_are_available(self):
         parser = monitor.build_parser()
         self.assertEqual("status", parser.parse_args(["status"]).command)

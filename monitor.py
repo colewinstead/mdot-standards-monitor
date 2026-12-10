@@ -898,14 +898,40 @@ def build_snapshot(
     retry_attempts: int = 1,
     retry_delay_seconds: float = 0.0,
 ) -> dict[str, object]:
-    rendered = retry_operation(
-        lambda: render_page(page_url),
+    link_filters = normalize_filters(filters)
+    link_filters.pop("extensions")
+
+    def listed_document_count(links: list[dict[str, str]]) -> int:
+        return len({
+            item["url"] for item in links
+            if is_mdot_document(item["url"]) and not is_excluded_document(item)
+        })
+
+    baseline_count = 0
+    if previous_snapshot and previous_snapshot.get("page_url") == page_url:
+        baseline_count = listed_document_count([
+            item for item in previous_snapshot.get("links", []) if item_matches_filters(item, link_filters)
+        ])
+
+    def read_page_inventory():
+        page = parse_rendered_page(render_page(page_url), page_url)
+        filtered_links = [item for item in page["links"] if item_matches_filters(item, link_filters)]
+        current_count = listed_document_count(filtered_links)
+        # An incomplete grid can still render successfully and contain many valid links.
+        if baseline_count - current_count >= 25 and current_count * 4 <= baseline_count * 3:
+            raise MonitorError(
+                f"MDOT inventory appears incomplete. Found {current_count} of {baseline_count} expected "
+                "document links based on the last saved baseline."
+            )
+        return page, filtered_links
+
+    page, filtered_page_links = retry_operation(
+        read_page_inventory,
         retry_attempts,
         retry_delay_seconds,
         logger,
-        "MDOT page render",
+        "MDOT page inventory",
     )
-    page = parse_rendered_page(rendered, page_url)
     document_by_url: dict[str, dict[str, str]] = {}
     for item in page["links"]:
         if not is_mdot_document(item["url"]) or is_excluded_document(item):
@@ -990,10 +1016,6 @@ def build_snapshot(
         if not is_excluded_document(item) and (
             item.get("identity") == RWD_MANUAL_ID or item_matches_filters(item, filters)
         )
-    ]
-    filtered_page_links = [
-        item for item in page["links"]
-        if item_matches_filters(item, {"sections": normalize_filters(filters)["sections"], "titles": normalize_filters(filters)["titles"]})
     ]
     logger.info("Rendered page with %d links and %d monitored documents", len(page["links"]), len(document_links))
     documents = carried_documents
